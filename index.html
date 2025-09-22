@@ -1,0 +1,687 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Scroller-8 — Obstacles (edge-push only)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <style>
+    :root { color-scheme: dark; }
+    body { margin: 0; background: #111; color: #eee; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; display: flex; flex-direction: column; align-items: center; gap: 8px; }
+    header { text-align: center; margin-top: 10px; }
+    canvas { display: block; image-rendering: pixelated; border: 1px solid #444; border-radius: 12px; box-shadow: 0 6px 20px rgba(0,0,0,0.35); }
+    .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: center; }
+    button, input[type=range] { margin: 0 2px; }
+    kbd { background: #333; border-radius: 4px; padding: 0 4px; border: 1px solid #555; }
+    .badge { font-size: 12px; opacity: 0.8; }
+  </style>
+</head>
+<body>
+  <header>
+    <h2>Scroller‑8 — Core + Obstacles</h2>
+    <p class="badge">W/S or ↑/↓ to move. Space = Pause/Run. Obstacles only push you when their <em>left edge</em> meets your <em>right edge</em>. If that push carries you off the left, game over.</p>
+  </header>
+
+  <div class="row">
+    <button id="btnRun">Pause</button>
+    <label>Speed x<span id="spSpeed">1.0</span></label>
+    <input id="rngSpeed" type="range" min="0.5" max="3" step="0.1" value="1">
+    <label><input id="chkDebug" type="checkbox"> Debug</label>
+    <button id="btnRestart">Restart</button>
+  </div>
+
+  <canvas id="game"></canvas>
+
+  <script>
+    (function(){
+      // --- Low-res buffer settings ---
+      const BASE_WIDTH = 192;   // internal low-res width
+      const BASE_HEIGHT = 108;  // internal low-res height
+      const SCALE_MIN = 3;      // min integer scale for crisp pixels
+
+      // --- World/Player ---
+      const LAYER_SPEEDS = [20, 40, 80]; // three parallax layers
+      const PLAYER_SPEED = 90;   // vertical speed (px/sec)
+      const PLAYER_SIZE = 8;     // player square size (px)
+      const BASELINE_X = Math.floor(BASE_WIDTH * 0.3); // default x (no horizontal control)
+
+      // --- Obstacles ---
+      const OB_SPEED = 80;            // obstacle scroll speed (px/sec)
+      const OB_MIN_GAP = 0.5;         // starting min seconds between spawns
+      const OB_MAX_GAP = 1.2;         // starting max seconds between spawns
+      const OB_MIN_GAP_FLOOR = 0.25;  // floor for min gap as difficulty ramps
+      const OB_MAX_GAP_FLOOR = 0.6;   // floor for max gap as difficulty ramps
+      const OB_GAP_DECAY_PER_S = 0.02; // how fast we reach the floor (per second)
+      const OB_W = PLAYER_SIZE;       // main column width equals player size
+      const OB_H_MIN = 10, OB_H_MAX = 28; // obstacle height range (px)
+      // Protrusions
+      const PRO_MIN = 0;                  // min protrusions per obstacle
+      const PRO_MAX = 3;                  // max protrusions per obstacle
+      const PRO_LEN_MIN = 4, PRO_LEN_MAX = 16;   // leftward length (px)
+      const PRO_H = Math.floor(PLAYER_SIZE / 2); // fixed vertical thickness
+
+      // Deterministic PRNG for obstacles (fixed seed per run)
+      const OB_SEED = 123456789;
+      function createRNG(seed){
+        let s = seed >>> 0;
+        return function(){
+          s += 0x6D2B79F5;
+          let t = Math.imul(s ^ (s >>> 15), 1 | s);
+          t ^= t + Math.imul(t ^ (t >>> 7), 61 | t);
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+      }
+      let obRand = createRNG(OB_SEED);
+      function obstacleRand(a,b){ return obRand()*(b-a)+a; }
+
+      // --- Right-arrow power-ups ---
+      const AR_SPEED = OB_SPEED;      // same scroll speed
+      const AR_MIN_GAP = 3.5;         // spawn every few seconds
+      const AR_MAX_GAP = 7.0;
+      const AR_SIZE = PLAYER_SIZE;    // same size as player box
+      const AR_SEED = 987654321;      // deterministic seed for arrows
+
+      // Edge-contact tolerance (in low-res pixels)
+      const EPS = 0.5;
+
+      // --- Colors (8-bit-ish palette) ---
+      const SKY = "#2b335f", FAR = "#3c4a9a", MID = "#6e78c6", NEAR = "#c2c6ff", GROUND = "#1b1e3b";
+      const PLAYER_COL = "#ffd400", EYE_COL = "#000000", OB_COL = "#ff6b6b", TEXT_COL = "#ffffff";
+      const AR_COL = "#7cffcb"; // minty green for right-arrow power-up
+
+      // DOM refs
+      const cvs = document.getElementById('game');
+      const btnRun = document.getElementById('btnRun');
+      const btnRestart = document.getElementById('btnRestart');
+      const rngSpeed = document.getElementById('rngSpeed');
+      const spSpeed = document.getElementById('spSpeed');
+      const chkDebug = document.getElementById('chkDebug');
+
+      // Canvas setup + integer scaling
+      let scale = SCALE_MIN;
+      function fit() {
+        const w = window.innerWidth; const h = window.innerHeight;
+        scale = Math.max(SCALE_MIN, Math.floor(Math.min(w / BASE_WIDTH, h / (BASE_HEIGHT + 120))));
+        cvs.width = BASE_WIDTH * scale;
+        cvs.height = BASE_HEIGHT * scale;
+      }
+      window.addEventListener('resize', fit);
+      fit();
+
+      const ctx = cvs.getContext('2d');
+      ctx.imageSmoothingEnabled = false;
+
+      // Game state
+      let isRunning = true;
+      let speedMul = 1.0;
+      let debug = false;
+      let gameOver = false;
+      let surviveTime = 0; // seconds survived this run
+      const PARALLAX_BAND = 30; // thickness of hill bands near ground strips
+      const DRAG_MAX = 12.5;    // max leftward drag speed (px/sec) when at the strip edge
+
+      // --- Audio (8‑bit style via WebAudio) ---
+      let audioCtx = null, masterGain = null, audioReady = false;
+      let whooshGain = null, whooshSrc = null;
+      function initAudio(){
+        if (audioReady) return;
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        masterGain = audioCtx.createGain();
+        masterGain.gain.value = 0.2;
+        masterGain.connect(audioCtx.destination);
+        // Persistent looped noise for whoosh; gain modulated per-frame
+        const length = Math.floor(1.0 * audioCtx.sampleRate);
+        const buffer = audioCtx.createBuffer(1, length, audioCtx.sampleRate);
+        const data = buffer.getChannelData(0);
+        for (let i = 0; i < length; i++) data[i] = Math.random() * 2 - 1;
+        whooshSrc = audioCtx.createBufferSource(); whooshSrc.buffer = buffer; whooshSrc.loop = true;
+        whooshGain = audioCtx.createGain(); whooshGain.gain.value = 0;
+        whooshSrc.connect(whooshGain).connect(masterGain);
+        whooshSrc.start();
+        audioReady = true;
+      }
+      async function ensureAudio(){
+        if (!audioReady) initAudio();
+        if (audioCtx && audioCtx.state === 'suspended') {
+          try { await audioCtx.resume(); } catch (e) { /* noop */ }
+        }
+        // Audible confirmation blip once audio is available
+        if (audioReady && audioCtx.state === 'running') {
+          try { tone('square', 880, 0.03, 0.15, 0.7); } catch(e) { /* noop */ }
+        }
+      }
+      function envGain(duration, peak, decay){
+        const g = audioCtx.createGain();
+        const now = audioCtx.currentTime;
+        g.gain.setValueAtTime(0, now);
+        g.gain.linearRampToValueAtTime(peak, now + 0.01);
+        g.gain.exponentialRampToValueAtTime(0.0001, now + Math.max(0.02, duration) * (decay || 1));
+        return g;
+      }
+      function tone(type, freq, duration, vol, decay){
+        if (!audioReady) return;
+        const osc = audioCtx.createOscillator();
+        osc.type = type || 'square';
+        osc.frequency.value = freq;
+        const g = envGain(duration || 0.1, (vol || 0.6), decay || 1);
+        osc.connect(g).connect(masterGain);
+        const now = audioCtx.currentTime;
+        osc.start(now);
+        osc.stop(now + (duration || 0.1) * (decay || 1) + 0.02);
+      }
+      function noise(duration, vol){
+        if (!audioReady) return;
+        const length = Math.floor((duration || 0.1) * audioCtx.sampleRate);
+        const buffer = audioCtx.createBuffer(1, length, audioCtx.sampleRate);
+        const data = buffer.getChannelData(0);
+        for (let i = 0; i < length; i++) data[i] = Math.random() * 2 - 1;
+        const src = audioCtx.createBufferSource(); src.buffer = buffer; src.loop = false;
+        const g = envGain(duration || 0.1, (vol || 0.5), 1);
+        src.connect(g).connect(masterGain);
+        const now = audioCtx.currentTime; src.start(now); src.stop(now + (duration || 0.1) + 0.02);
+      }
+      // Simple SFX macros
+      function sfxArrow(){ tone('square', 880, 0.06, 0.5, 0.8); tone('square', 1320, 0.05, 0.4, 0.7); }
+      function sfxPush(){ noise(0.05, 0.35); tone('square', 220, 0.04, 0.25, 0.6); }
+      function sfxPause(resume){ tone('square', resume ? 660 : 330, 0.05, 0.3, 0.7); }
+      function sfxRestart(){ tone('square', 523.25, 0.08, 0.45, 0.9); }
+      function sfxGameOver(){ tone('square', 196, 0.18, 0.5, 1.2); tone('square', 98, 0.25, 0.4, 1.1); }
+      function sfxSpawnObstacle(){ tone('square', 220, 0.04, 0.22, 0.7); }
+      function sfxSpawnArrow(){ tone('square', 990, 0.03, 0.22, 0.6); }
+      function endGame(){
+        if (gameOver) return;
+        isRunning = false; gameOver = true; btnRun.textContent = 'Run'; sfxGameOver();
+      }
+
+      // Ambient SFX state
+      let ambTickTimer = 0; // seconds
+      let whooshCooldown = 0; // seconds
+
+      const player = { x: BASELINE_X, y: BASE_HEIGHT * 0.5, w: PLAYER_SIZE, h: PLAYER_SIZE };
+      const offsets = [0,0,0];
+      const keys = { up: false, down: false };
+
+      // Obstacles array of {x,y,w,h, protrusions: [{y,h,len}]}
+      let obstacles = [];
+      let spawnTimer = obstacleRand(OB_MIN_GAP, OB_MAX_GAP);
+
+      // Right-arrow power-ups array of {x,y,w,h}
+      let arrows = [];
+      let arRand = createRNG(AR_SEED);
+      function arrowRand(a,b){ return arRand()*(b-a)+a; }
+      let arrowTimer = arrowRand(AR_MIN_GAP, AR_MAX_GAP);
+
+      // Input
+      window.addEventListener('keydown', e => {
+        if (e.key === 'ArrowUp' || e.key === 'w' || e.key === 'W') keys.up = true;
+        if (e.key === 'ArrowDown' || e.key === 's' || e.key === 'S') keys.down = true;
+        if (e.key === ' ') toggleRun();
+      });
+      window.addEventListener('keyup', e => {
+        if (e.key === 'ArrowUp' || e.key === 'w' || e.key === 'W') keys.up = false;
+        if (e.key === 'ArrowDown' || e.key === 's' || e.key === 'S') keys.down = false;
+      });
+
+      // Touch drag to move vertically
+      let dragging = false, lastY = 0;
+      cvs.addEventListener('mousedown', e => { dragging = true; lastY = e.clientY; });
+      window.addEventListener('mousemove', e => {
+        if (!dragging) return; const dy = e.clientY - lastY; lastY = e.clientY; player.y += dy / scale / 3;
+      });
+      window.addEventListener('mouseup', () => dragging = false);
+      cvs.addEventListener('touchstart', e => { dragging = true; lastY = e.touches[0].clientY; }, { passive: true });
+      window.addEventListener('touchmove', e => { if (!dragging) return; const y = e.touches[0].clientY; const dy = y - lastY; lastY = y; player.y += dy / scale / 3; }, { passive: true });
+      window.addEventListener('touchend', () => dragging = false);
+
+      // UI controls
+      btnRun.addEventListener('click', async () => { await ensureAudio(); toggleRun(); });
+      btnRestart.addEventListener('click', async () => { await ensureAudio(); restart(); });
+      // Initialize audio on any user gesture on the page (extra safety)
+      window.addEventListener('pointerdown', ensureAudio, { once: true });
+      window.addEventListener('keydown', ensureAudio, { once: true });
+      rngSpeed.addEventListener('input', () => { speedMul = parseFloat(rngSpeed.value); spSpeed.textContent = speedMul.toFixed(1); });
+      chkDebug.addEventListener('change', () => debug = chkDebug.checked);
+
+      function toggleRun(){
+        if (gameOver) { restart(); return; }
+        isRunning = !isRunning; btnRun.textContent = isRunning ? 'Pause' : 'Run';
+        sfxPause(isRunning);
+      }
+
+      function restart(){
+        // reset state
+        isRunning = true; btnRun.textContent = 'Pause';
+        gameOver = false;
+        surviveTime = 0;
+        player.x = BASELINE_X; player.y = BASE_HEIGHT * 0.5;
+        obstacles = [];
+        obRand = createRNG(OB_SEED);
+        spawnTimer = obstacleRand(OB_MIN_GAP, OB_MAX_GAP);
+        arrows = [];
+        arRand = createRNG(AR_SEED);
+        arrowTimer = arrowRand(AR_MIN_GAP, AR_MAX_GAP);
+        sfxRestart();
+      }
+
+      // Main loop
+      let last = performance.now();
+      let raf = requestAnimationFrame(loop);
+      function loop(now){
+        const dt = Math.min(0.05, (now - last) / 1000);
+        last = now;
+        if (isRunning) update(dt);
+        render();
+        raf = requestAnimationFrame(loop);
+      }
+
+      function update(dt){
+        // Real-time survival timer (not affected by speed multiplier)
+        surviveTime += dt;
+        // Layers scroll
+        for (let i=0;i<offsets.length;i++) offsets[i] = (offsets[i] + LAYER_SPEEDS[i]*dt*speedMul) % BASE_WIDTH;
+
+        // Vertical movement & clamp
+        const dir = (keys.up? -1 : 0) + (keys.down? 1 : 0);
+        const prevPlayerY = player.y;
+        player.y += dir * PLAYER_SPEED * dt * speedMul;
+        const half = PLAYER_SIZE/2;
+        const topBound = 10 + half; // avoid top ground strip (10px)
+        const bottomBound = BASE_HEIGHT - 10 - half; // avoid bottom ground strip (10px)
+        player.y = Math.max(topBound, Math.min(bottomBound, player.y));
+
+        // Parallax band drag: leftward, proportional to proximity to ground strips
+        const distTop = (player.y - half) - 10; // distance from top ground
+        let fTop = 0;
+        if (distTop >= 0 && distTop < PARALLAX_BAND) {
+          fTop = (PARALLAX_BAND - distTop) / PARALLAX_BAND;
+        }
+        const distBottom = (BASE_HEIGHT - 10) - (player.y + half); // distance from bottom ground
+        let fBottom = 0;
+        if (distBottom >= 0 && distBottom < PARALLAX_BAND) {
+          fBottom = (PARALLAX_BAND - distBottom) / PARALLAX_BAND;
+        }
+        const dragFactor = Math.max(fTop, fBottom);
+        if (dragFactor > 0) {
+          player.x -= DRAG_MAX * dragFactor * dt * speedMul;
+          const rightLimit = BASE_WIDTH - player.w/2 - 1;
+          if (player.x > rightLimit) player.x = rightLimit;
+          // Game over if drag alone carries player off the left edge
+          if (player.x + player.w / 2 < 0) { endGame(); }
+        }
+
+        // Ambient tick every ~0.5s while running
+        if (isRunning && audioReady) {
+          ambTickTimer -= dt;
+          if (ambTickTimer <= 0) {
+            tone('square', 1200, 0.01, 0.08, 0.6);
+            ambTickTimer = 0.5;
+          }
+        }
+
+        // Continuous whoosh proportional to drag
+        if (audioReady && whooshGain) {
+          const target = Math.min(0.2, dragFactor * 0.2);
+          // simple smoothing
+          const g = whooshGain.gain;
+          const now = audioCtx.currentTime;
+          g.cancelScheduledValues(now);
+          g.linearRampToValueAtTime(target, now + 0.05);
+        }
+
+        // Compute current difficulty ramp for obstacle spawn gaps
+        const ramp = Math.min(1, surviveTime * OB_GAP_DECAY_PER_S);
+        const curMinGap = OB_MIN_GAP - (OB_MIN_GAP - OB_MIN_GAP_FLOOR) * ramp;
+        const curMaxGap = OB_MAX_GAP - (OB_MAX_GAP - OB_MAX_GAP_FLOOR) * ramp;
+
+        // Spawn obstacles
+        spawnTimer -= dt * speedMul;
+        if (spawnTimer <= 0){
+          const spawned = spawnObstacle();
+          if (spawned) sfxSpawnObstacle();
+          // Reset timer even if spawn failed; use shorter retry on failure
+          spawnTimer = spawned
+            ? obstacleRand(curMinGap, curMaxGap)
+            : obstacleRand(curMinGap * 0.2, curMinGap * 0.6);
+        }
+
+        // Spawn right-arrow power-ups
+        arrowTimer -= dt * speedMul;
+        if (arrowTimer <= 0){
+          spawnArrow(); sfxSpawnArrow();
+          arrowTimer = arrowRand(AR_MIN_GAP, AR_MAX_GAP);
+        }
+
+        // Update obstacles and handle edge-contact pushing
+        let pushingThisFrame = false; // true only if we actually applied a push this frame
+        for (let i = obstacles.length - 1; i >= 0; i--) {
+          const ob = obstacles[i];
+
+          // Move obstacle and keep previous left edge for edge-contact test
+          const dx = OB_SPEED * dt * speedMul;
+          const prevLeft = ob.x;
+          ob.x -= dx;
+
+          // Remove off-screen and skip further checks
+          if (ob.x + ob.w < -2) { obstacles.splice(i, 1); continue; }
+
+          // Vertical overlap required for any interaction with main column
+          const vOverlapMain = (player.y + player.h / 2) > ob.y && (player.y - player.h / 2) < (ob.y + ob.h);
+          if (!vOverlapMain && (!ob.protrusions || ob.protrusions.length === 0)) continue;
+
+          const pRight = player.x + player.w / 2;
+          const pLeft = player.x - player.w / 2;
+          const oLeft = ob.x;
+          const oRight = ob.x + ob.w;
+
+          // CASE A: Left edge just touched this frame (crossed from > to <= player's right)
+          if (vOverlapMain && prevLeft - EPS > pRight && oLeft - EPS <= pRight) {
+            // Snap flush and push by obstacle motion
+            player.x = oLeft - player.w / 2 - dx;
+            pushingThisFrame = true; sfxPush();
+            // Immediate game-over check on the exact pushing frame
+            if (player.x + player.w / 2 < 0) { endGame(); }
+            continue;
+          }
+
+          // CASE B: Continuing flush contact (edges aligned within tolerance)
+          if (vOverlapMain && Math.abs(pRight - oLeft) <= EPS) {
+            player.x -= dx;
+            pushingThisFrame = true; sfxPush();
+            if (player.x + player.w / 2 < 0) { endGame(); }
+            continue;
+          }
+
+          // CASE C: If true horizontal penetration occurred (large dt), separate without starting a push
+          // Only resolve when rectangles actually overlap horizontally.
+          if (vOverlapMain && pRight > oLeft && pLeft < oRight) {
+            // Place the player slightly to the left of flush so next frame is NOT considered aligned
+            player.x = Math.min(player.x, oLeft - player.w / 2 - (EPS + 0.01));
+            // Do NOT mark pushingThisFrame
+            continue;
+          }
+
+          // Handle protrusions
+          if (ob.protrusions && ob.protrusions.length) {
+            for (let j = 0; j < ob.protrusions.length; j++) {
+              const pr = ob.protrusions[j];
+              const prLeft = ob.x - pr.len;
+              const prRight = ob.x;
+              const prTop = pr.y;
+              const prBottom = pr.y + pr.h;
+              const vOverlapPro = (player.y + player.h / 2) > prTop && (player.y - player.h / 2) < prBottom;
+              if (!vOverlapPro) continue;
+
+              const prevLeftPro = prevLeft - pr.len;
+
+              // Left edge just touched this frame for protrusion
+              if (prevLeftPro - EPS > pRight && prLeft - EPS <= pRight) {
+                player.x = prLeft - player.w / 2 - dx;
+                pushingThisFrame = true;
+          if (player.x + player.w / 2 < 0) { endGame(); }
+                continue;
+              }
+              // Continuing flush contact with protrusion
+              if (Math.abs(pRight - prLeft) <= EPS) {
+                player.x -= dx;
+                pushingThisFrame = true;
+                if (player.x + player.w / 2 < 0) { isRunning = false; gameOver = true; btnRun.textContent = 'Run'; }
+                continue;
+              }
+              // Penetration separation for protrusion
+              if (pRight > prLeft && pLeft < prRight) {
+                player.x = Math.min(player.x, prLeft - player.w / 2 - (EPS + 0.01));
+                continue;
+              }
+            }
+          }
+        }
+
+        // Note: game-over is handled only during actual pushing frames (CASE A/B)
+
+        // Vertical blocking against obstacle shapes
+        outer: {
+          const px0 = player.x - player.w/2, px1 = player.x + player.w/2;
+          const py0 = player.y - player.h/2, py1 = player.y + player.h/2;
+          for (let i = 0; i < obstacles.length; i++) {
+            const ob = obstacles[i];
+            const ox0 = ob.x, ox1 = ob.x + ob.w, oy0 = ob.y, oy1 = ob.y + ob.h;
+            if (px0 < ox1 && px1 > ox0 && py0 < oy1 && py1 > oy0) { player.y = prevPlayerY; break outer; }
+            if (ob.protrusions) {
+              for (let j = 0; j < ob.protrusions.length; j++) {
+                const pr = ob.protrusions[j];
+                const rx0 = ob.x - pr.len, rx1 = ob.x, ry0 = pr.y, ry1 = pr.y + pr.h;
+                if (px0 < rx1 && px1 > rx0 && py0 < ry1 && py1 > ry0) { player.y = prevPlayerY; break outer; }
+              }
+            }
+          }
+        }
+
+        // Update right-arrow power-ups: move, collide, apply boost, cleanup
+        for (let i = arrows.length - 1; i >= 0; i--) {
+          const ar = arrows[i];
+          const dx = AR_SPEED * dt * speedMul;
+          ar.x -= dx;
+          if (ar.x + ar.w < -2) { arrows.splice(i, 1); continue; }
+
+          // Collision with player (AABB)
+          const overlap =
+            (player.x - player.w/2) < (ar.x + ar.w) &&
+            (player.x + player.w/2) > ar.x &&
+            (player.y - player.h/2) < (ar.y + ar.h) &&
+            (player.y + player.h/2) > ar.y;
+          if (!overlap) continue;
+
+          // Apply rightward boost of approx one player width
+          player.x += PLAYER_SIZE;
+          // Clamp to visible area (keep a small right margin to avoid clipping)
+          const rightLimit = BASE_WIDTH - player.w/2 - 1;
+          if (player.x > rightLimit) player.x = rightLimit;
+
+          // Consume the arrow
+          arrows.splice(i, 1);
+          sfxArrow();
+        }
+      }
+
+      function render(){
+        const ctx2d = ctx;
+        ctx2d.clearRect(0,0,cvs.width,cvs.height);
+        const buf = document.createElement('canvas');
+        buf.width = BASE_WIDTH; buf.height = BASE_HEIGHT;
+        const b = buf.getContext('2d'); b.imageSmoothingEnabled = false;
+
+        // Sky
+        b.fillStyle = SKY; b.fillRect(0,0,BASE_WIDTH,BASE_HEIGHT);
+        // Parallax layers (simple hills) - bottom
+        drawLayer(b, BASE_HEIGHT, offsets[0], 12, FAR, 24);
+        drawLayer(b, BASE_HEIGHT, offsets[1], 8,  MID, 16);
+        drawLayer(b, BASE_HEIGHT, offsets[2], 4,  NEAR, 8);
+        // Parallax layers mirrored at top
+        drawLayerTop(b, offsets[0], 12, FAR, 24);
+        drawLayerTop(b, offsets[1], 8,  MID, 16);
+        drawLayerTop(b, offsets[2], 4,  NEAR, 8);
+        // Ground
+        b.fillStyle = GROUND; b.fillRect(0, BASE_HEIGHT - 10, BASE_WIDTH, 10);
+        // Top mirror ground
+        b.fillRect(0, 0, BASE_WIDTH, 10);
+
+        // Obstacles
+        for (const ob of obstacles){
+          // Main column
+          b.fillStyle = OB_COL;
+          b.fillRect(Math.round(ob.x), Math.round(ob.y), ob.w, ob.h);
+          // Protrusions
+          if (ob.protrusions) {
+            for (const pr of ob.protrusions){
+              const ax = Math.round(ob.x - pr.len), ay = Math.round(pr.y);
+              b.fillRect(ax, ay, pr.len, pr.h);
+            }
+          }
+        }
+
+        // Right-arrow power-ups
+        for (const ar of arrows){
+          const ax = Math.round(ar.x), ay = Math.round(ar.y);
+          b.fillStyle = AR_COL; b.fillRect(ax, ay, ar.w, ar.h);
+          // Draw a small right-pointing chevron inside
+          b.fillStyle = EYE_COL;
+          b.beginPath();
+          b.moveTo(ax + 2, ay + Math.floor(ar.h/2) - 2);
+          b.lineTo(ax + ar.w - 2, ay + Math.floor(ar.h/2));
+          b.lineTo(ax + 2, ay + Math.floor(ar.h/2) + 2);
+          b.closePath();
+          b.fill();
+        }
+
+        // Player
+        const px = Math.round(player.x - player.w/2);
+        const py = Math.round(player.y - player.h/2);
+        b.fillStyle = PLAYER_COL; b.fillRect(px, py, player.w, player.h);
+        b.fillStyle = EYE_COL; b.fillRect(px + 5, py + 3, 2, 2);
+
+        // HUD
+        b.fillStyle = TEXT_COL; b.font = '6px monospace';
+        b.fillText(`SPEED x${speedMul.toFixed(1)}  ${isRunning ? 'RUN' : 'PAUSE'}  TIME ${Math.floor(surviveTime)}s`, 4, 8);
+        if (debug) b.fillText(`x=${player.x.toFixed(1)} y=${player.y.toFixed(1)} ob=${obstacles.length} ar=${arrows.length}`, 4, 16);
+
+        // Game over banner
+        if (gameOver){
+          const msg = 'PUSHED OFF — GAME OVER';
+          b.fillText(msg, Math.floor((BASE_WIDTH - msg.length*4)/2), Math.floor(BASE_HEIGHT/2));
+          const timeMsg = `TIME ${Math.floor(surviveTime)}s`;
+          b.fillText(timeMsg, Math.floor((BASE_WIDTH - timeMsg.length*4)/2), Math.floor(BASE_HEIGHT/2)+10);
+          b.fillText('Press Run or Restart', Math.floor(BASE_WIDTH/2 - 40), Math.floor(BASE_HEIGHT/2)+20);
+        }
+
+        // Blit scaled
+        ctx2d.save(); ctx2d.imageSmoothingEnabled = false;
+        ctx2d.drawImage(buf, 0, 0, BASE_WIDTH*scale, BASE_HEIGHT*scale);
+        ctx2d.restore();
+      }
+
+      // Helpers
+      function drawLayer(b, H, off, step, color, amp){
+        b.fillStyle = color;
+        for(let x = -off; x < BASE_WIDTH; x += step){
+          const h = Math.floor((Math.sin((x + off) * 0.1) * 0.5 + 0.5) * amp) + 6;
+          b.fillRect(Math.floor(x), H - 10 - h, step - 1, h);
+        }
+      }
+      function drawLayerTop(b, off, step, color, amp){
+        b.fillStyle = color;
+        for(let x = -off; x < BASE_WIDTH; x += step){
+          const h = Math.floor((Math.sin((x + off) * 0.1) * 0.5 + 0.5) * amp) + 6;
+          // Mirror: draw downwards from the top ground band (10px)
+          b.fillRect(Math.floor(x), 10, step - 1, h);
+        }
+      }
+      function rand(a,b){ return Math.random()*(b-a)+a; }
+      function spawnObstacle(){
+        const w = OB_W;
+        const h = Math.floor(obstacleRand(OB_H_MIN, OB_H_MAX));
+        const margin = 14; // keep away from very top/bottom
+        // Pick a y more freely, but ensure global passability: among recent obstacles near spawn side
+        // plus this candidate, there must exist at least one vertical gap >= PLAYER_SIZE anywhere
+        // (could be above all, between, or below all). This avoids lane patterns.
+        const attemptsMax = 32;
+        let y = 0;
+        let found = false;
+        for (let att = 0; att < attemptsMax; att++){
+          const candY = Math.floor(obstacleRand(margin, BASE_HEIGHT - 10 - margin - h)) + 0.5;
+          const cand = { x: BASE_WIDTH + w, y: candY, w, h };
+          // Build vertical coverage intervals from recent obstacles (near right side)
+          const intervals = [];
+          for (let i = 0; i < obstacles.length; i++){
+            const ob = obstacles[i];
+            if (ob.x <= BASE_WIDTH / 2) continue;
+            intervals.push([ob.y, ob.y + ob.h]);
+          }
+          // add candidate interval
+          intervals.push([cand.y, cand.y + cand.h]);
+          // Merge intervals and check for a gap >= PLAYER_SIZE anywhere in play area
+          intervals.sort((a,b)=> a[0]-b[0]);
+          let curStart = null, curEnd = null;
+          const merged = [];
+          for (let k = 0; k < intervals.length; k++){
+            const [a,b] = intervals[k];
+            if (curStart === null){ curStart = a; curEnd = b; continue; }
+            if (a <= curEnd){ curEnd = Math.max(curEnd, b); }
+            else { merged.push([curStart, curEnd]); curStart = a; curEnd = b; }
+          }
+          if (curStart !== null) merged.push([curStart, curEnd]);
+          const playTop = margin;
+          const playBottom = BASE_HEIGHT - 10 - margin;
+          let passable = false;
+          let prev = playTop;
+          for (let k = 0; k < merged.length; k++){
+            const [a,b] = merged[k];
+            const gap = a - prev;
+            if (gap >= PLAYER_SIZE) { passable = true; break; }
+            prev = Math.max(prev, b);
+          }
+          if (!passable){
+            // check gap below last interval
+            if (playBottom - prev >= PLAYER_SIZE) passable = true;
+          }
+          if (passable){ y = candY; found = true; break; }
+        }
+        if (!found) return false; // skip spawn if no safe vertical slot this tick
+        // Create protrusions deterministically
+        const protrusions = [];
+        const count = Math.floor(obstacleRand(PRO_MIN, PRO_MAX + 1));
+        const maxAttempts = 8 * (count || 1);
+        let attempts = 0;
+        while (protrusions.length < count && attempts < maxAttempts) {
+          attempts++;
+          const len = Math.floor(obstacleRand(PRO_LEN_MIN, PRO_LEN_MAX));
+          const ph = PRO_H;
+          const py = Math.floor(obstacleRand(y, y + h - ph));
+          let ok = true;
+          for (let k = 0; k < protrusions.length; k++) {
+            const p = protrusions[k];
+            const gap = (py > p.y)
+              ? (py - (p.y + p.h))
+              : (p.y - (py + ph));
+            if (gap < PLAYER_SIZE) { ok = false; break; }
+          }
+          if (ok) protrusions.push({ y: py, h: ph, len });
+        }
+        obstacles.push({ x: BASE_WIDTH + w, y, w, h, protrusions });
+        return true;
+      }
+      function spawnArrow(){
+        const w = AR_SIZE, h = AR_SIZE;
+        const margin = 14;
+        // Try several deterministic candidates to avoid overlapping obstacles
+        const tryCount = 6;
+        let placed = false;
+        for (let t = 0; t < tryCount; t++){
+          const y = Math.floor(arrowRand(margin, BASE_HEIGHT - 10 - margin - h)) + 0.5;
+          const ax0 = BASE_WIDTH + w, ax1 = BASE_WIDTH + w + w;
+          const ay0 = y, ay1 = y + h;
+          let overlaps = false;
+          for (let i = 0; i < obstacles.length && !overlaps; i++) {
+            const ob = obstacles[i];
+            // main column
+            const ox0 = ob.x, ox1 = ob.x + ob.w, oy0 = ob.y, oy1 = ob.y + ob.h;
+            if (ax0 < ox1 && ax1 > ox0 && ay0 < oy1 && ay1 > oy0) { overlaps = true; break; }
+            // protrusions
+            if (ob.protrusions) {
+              for (let j = 0; j < ob.protrusions.length; j++) {
+                const pr = ob.protrusions[j];
+                const rx0 = ob.x - pr.len, rx1 = ob.x, ry0 = pr.y, ry1 = pr.y + pr.h;
+                if (ax0 < rx1 && ax1 > rx0 && ay0 < ry1 && ay1 > ry0) { overlaps = true; break; }
+              }
+            }
+          }
+          if (!overlaps) {
+            arrows.push({ x: BASE_WIDTH + w, y, w, h });
+            placed = true;
+            break;
+          }
+        }
+        // If all tries overlap, skip this spawn to avoid unfair overlaps
+      }
+    })();
+  </script>
+</body>
+</html>
